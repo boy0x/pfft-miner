@@ -27,6 +27,10 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from telegram_notifier import TelegramNotifier, html_escape, short_addr  # noqa: E402
+
 # Load .env file if present (no external dependency)
 _env_path = Path(__file__).parent / ".env"
 if _env_path.exists():
@@ -416,7 +420,14 @@ def solve_pow_gpu(
     return None
 
 
-def submit_mint(web3, wallet, contract, nonce: int) -> bool:
+def submit_mint(web3, wallet, contract, nonce: int) -> dict:
+    result = {
+        "success": False,
+        "tx_hash": "",
+        "block_number": None,
+        "gas_used": None,
+        "error": "",
+    }
     try:
         fn = contract.functions.freeMint(nonce)
         tx = fn.build_transaction(
@@ -432,23 +443,30 @@ def submit_mint(web3, wallet, contract, nonce: int) -> bool:
 
         signed = wallet.sign_transaction(tx)
         tx_hash = web3.eth.send_raw_transaction(signed.raw_transaction)
-        print(f"  📤 TX: https://etherscan.io/tx/0x{tx_hash.hex()}")
+        tx_hex = tx_hash.hex()
+        result["tx_hash"] = tx_hex
+        print(f"  📤 TX: https://etherscan.io/tx/0x{tx_hex}")
 
         receipt = web3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
+        result["block_number"] = receipt.blockNumber
+        result["gas_used"] = receipt.gasUsed
         if receipt.status == 1:
             print(f"  ✅ MINT OK | Block {receipt.blockNumber} | Gas {receipt.gasUsed}")
-            return True
-
-        print(f"  ❌ REVERTED | Gas {receipt.gasUsed}")
-        return False
+            result["success"] = True
+        else:
+            print(f"  ❌ REVERTED | Gas {receipt.gasUsed}")
+            result["error"] = "reverted"
     except Exception as exc:
         print(f"  ❌ TX error: {exc}")
-        return False
+        result["error"] = str(exc)
+    return result
 
 
 def main():
     from eth_account import Account
     from web3 import Web3
+
+    notifier = TelegramNotifier.from_env()
 
     np, cuda, kernel = require_gpu()
 
@@ -457,12 +475,18 @@ def main():
     print(f"  Contract: {CONTRACT}")
     print(f"  RPC: {RPC}")
     print(f"  GPU grid: {GPU_BLOCKS} blocks x {GPU_THREADS} threads")
+    if notifier.enabled:
+        print("  📨 Telegram notifications: enabled")
     print("=" * 60)
 
     global w3
     w3 = Web3(Web3.HTTPProvider(RPC, request_kwargs={"timeout": 30}))
     if not w3.is_connected():
         print("❌ Cannot connect to RPC")
+        notifier.send(
+            f"❌ <b>PFFT GPU Miner could not start</b>\nRPC: <code>{html_escape(RPC)}</code>",
+            level="errors",
+        )
         sys.exit(1)
     print(f"✅ Connected | Block #{w3.eth.block_number}")
 
@@ -481,8 +505,36 @@ def main():
     print(f"💰 ETH: {eth_bal:.6f}")
     if eth_bal < 0.00005:
         print("⚠️  Low ETH! Need ~0.00005+ ETH for gas")
+        notifier.send(
+            f"⚠️ <b>Low ETH balance</b>\nWallet: <code>{short_addr(wallet.address)}</code>\n"
+            f"Balance: {eth_bal:.6f} ETH (need ~0.00005+ for gas)",
+            level="important",
+        )
 
     contract = load_contract(w3)
+
+    try:
+        initial_status = get_status(w3, contract, wallet.address)
+        notifier.send(
+            "🚀 <b>PFFT Miner started</b> (GPU)\n"
+            f"Wallet: <code>{html_escape(wallet.address)}</code>\n"
+            f"ETH: {eth_bal:.6f}\n"
+            f"GPU grid: {GPU_BLOCKS} x {GPU_THREADS}\n"
+            f"Supply: {initial_status['total_minted']/1e18:,.0f} / "
+            f"{initial_status['max_supply']/1e18:,.0f} PFFT "
+            f"({initial_status['progress']:.1f}%)\n"
+            f"Next mint: ~{initial_status['next_mint']/1e18:,.2f} PFFT\n"
+            f"Difficulty: {initial_status['difficulty_bits']}-bit\n"
+            f"Wallet minted: {initial_status['wallet_minted']/1e18:,.2f} / 10,000 PFFT",
+            level="important",
+        )
+    except Exception as exc:
+        notifier.send(
+            f"🚀 <b>PFFT Miner started</b> (GPU)\nWallet: <code>{html_escape(wallet.address)}</code>\n"
+            f"⚠️ Initial status fetch failed: <code>{html_escape(str(exc)[:200])}</code>",
+            level="important",
+        )
+
     total_mints = 0
     total_pfft = 0.0
     round_num = 0
@@ -509,12 +561,25 @@ def main():
 
             if status["total_minted"] >= status["max_supply"]:
                 print("  🏁 Max supply reached!")
+                notifier.send(
+                    "🏁 <b>Max supply reached</b> — GPU mining stopped.",
+                    level="important",
+                )
                 break
             if status["wallet_minted"] >= 10_000 * 1e18:
                 print("  🏁 Wallet cap (10,000 PFFT) reached!")
+                notifier.send(
+                    "🏁 <b>Wallet cap reached</b> (10,000 PFFT) — GPU mining stopped.\n"
+                    f"Wallet: <code>{short_addr(wallet.address)}</code>",
+                    level="important",
+                )
                 break
         except Exception as exc:
             print(f"  ⚠️  Status error: {exc}, retrying in 15s...")
+            notifier.send(
+                f"⚠️ <b>Status error</b>: <code>{html_escape(str(exc)[:200])}</code>\nRetrying in 15s...",
+                level="errors",
+            )
             time.sleep(15)
             continue
 
@@ -522,6 +587,7 @@ def main():
         start_nonce_seed = secrets.randbelow(2**64 - 1)
         print(f"  ⛏️  GPU mining ({status['difficulty_bits']}-bit)...")
         print(f"  🎲 Start nonce: {start_nonce_seed}")
+        mining_start = time.time()
         nonce = solve_pow_gpu(
             np,
             cuda,
@@ -533,6 +599,7 @@ def main():
         if nonce is None:
             print("  Stopped before finding nonce")
             break
+        mining_time = time.time() - mining_start
 
         try:
             valid = contract.functions.isValidPow(wallet.address, nonce).call()
@@ -542,13 +609,38 @@ def main():
         except Exception as exc:
             print(f"  ⚠️  Verify error: {exc}, submitting anyway...")
 
-        if submit_mint(w3, wallet, contract, nonce):
+        mint = submit_mint(w3, wallet, contract, nonce)
+        if mint["success"]:
             total_mints += 1
             earned = status["next_mint"] / 1e18
             total_pfft += earned
             print(
                 f"  💰 +{earned:,.2f} PFFT | "
                 f"Total: {total_pfft:,.2f} PFFT from {total_mints} mints"
+            )
+            tx_hex = mint["tx_hash"]
+            notifier.send(
+                f"✅ <b>MINT OK</b> · GPU Round #{round_num}\n"
+                f"+{earned:,.2f} PFFT (session: {total_pfft:,.2f} PFFT / "
+                f"{total_mints} mints)\n"
+                f"Mining time: {mining_time:.0f}s · Difficulty: {status['difficulty_bits']}-bit\n"
+                f"Gas: {mint['gas_used']} · Block: {mint['block_number']}\n"
+                f"TX: <a href=\"https://etherscan.io/tx/0x{tx_hex}\">0x{tx_hex[:10]}...</a>",
+                level="important",
+            )
+        elif mint["error"] == "reverted":
+            tx_hex = mint["tx_hash"]
+            notifier.send(
+                f"❌ <b>MINT REVERTED</b> · GPU Round #{round_num}\n"
+                f"Gas used: {mint['gas_used']}\n"
+                f"TX: <a href=\"https://etherscan.io/tx/0x{tx_hex}\">0x{tx_hex[:10]}...</a>",
+                level="important",
+            )
+        elif mint["error"]:
+            notifier.send(
+                f"❌ <b>TX error</b> · GPU Round #{round_num}\n"
+                f"<code>{html_escape(mint['error'][:300])}</code>",
+                level="errors",
             )
 
         elapsed = time.time() - global_start
@@ -560,12 +652,21 @@ def main():
             print(f"  ⏳ {PAUSE_BETWEEN_ROUNDS}s cooldown...")
             time.sleep(PAUSE_BETWEEN_ROUNDS)
 
+    runtime_min = (time.time() - global_start) / 60
     print(f"\n{'=' * 60}")
     print("  GPU Session Summary")
     print(f"  Mints: {total_mints}")
     print(f"  PFFT earned: {total_pfft:,.2f}")
-    print(f"  Runtime: {(time.time() - global_start) / 60:.1f} min")
+    print(f"  Runtime: {runtime_min:.1f} min")
     print(f"{'=' * 60}")
+
+    notifier.send(
+        "🛑 <b>PFFT Miner stopped</b> (GPU)\n"
+        f"Mints: {total_mints}\n"
+        f"PFFT earned: {total_pfft:,.2f}\n"
+        f"Runtime: {runtime_min:.1f} min",
+        level="important",
+    )
 
 
 signal.signal(signal.SIGINT, handle_signal)

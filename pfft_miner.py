@@ -45,6 +45,8 @@ except ImportError:
     print("   pip install pycryptodome web3")
     sys.exit(1)
 
+from telegram_notifier import TelegramNotifier, html_escape, short_addr
+
 def keccak256(data: bytes) -> bytes:
     return _keccak_mod.new(digest_bits=256, data=data).digest()
 
@@ -151,8 +153,15 @@ def get_challenge(contract, wallet_addr):
     return c if isinstance(c, bytes) else c.to_bytes(32, 'big')
 
 
-def submit_mint(w3, wallet, contract, nonce: int) -> bool:
-    """Submit freeMint tx."""
+def submit_mint(w3, wallet, contract, nonce: int) -> dict:
+    """Submit freeMint tx. Returns a result dict for downstream reporting."""
+    result = {
+        "success": False,
+        "tx_hash": "",
+        "block_number": None,
+        "gas_used": None,
+        "error": "",
+    }
     try:
         fn = contract.functions.freeMint(nonce)
         tx = fn.build_transaction({
@@ -166,18 +175,23 @@ def submit_mint(w3, wallet, contract, nonce: int) -> bool:
 
         signed = wallet.sign_transaction(tx)
         tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
-        print(f"  📤 TX: https://etherscan.io/tx/0x{tx_hash.hex()}")
+        tx_hex = tx_hash.hex()
+        result["tx_hash"] = tx_hex
+        print(f"  📤 TX: https://etherscan.io/tx/0x{tx_hex}")
 
         receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
+        result["block_number"] = receipt.blockNumber
+        result["gas_used"] = receipt.gasUsed
         if receipt.status == 1:
             print(f"  ✅ MINT OK | Block {receipt.blockNumber} | Gas {receipt.gasUsed}")
-            return True
+            result["success"] = True
         else:
             print(f"  ❌ REVERTED | Gas {receipt.gasUsed}")
-            return False
+            result["error"] = "reverted"
     except Exception as e:
         print(f"  ❌ TX error: {e}")
-        return False
+        result["error"] = str(e)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -197,10 +211,14 @@ def main():
     from web3 import Web3
     from eth_account import Account
 
+    notifier = TelegramNotifier.from_env()
+
     print("=" * 60)
     print("  ⛏️  PFFT Miner Bot — Pow Free Fair Token")
     print(f"  Contract: {CONTRACT}")
     print(f"  RPC: {RPC}")
+    if notifier.enabled:
+        print("  📨 Telegram notifications: enabled")
     print("=" * 60)
 
     # Connect
@@ -208,6 +226,10 @@ def main():
     w3 = Web3(Web3.HTTPProvider(RPC, request_kwargs={"timeout": 30}))
     if not w3.is_connected():
         print("❌ Cannot connect to RPC")
+        notifier.send(
+            f"❌ <b>PFFT Miner could not start</b>\nRPC: <code>{html_escape(RPC)}</code>",
+            level="errors",
+        )
         sys.exit(1)
     print(f"✅ Connected | Block #{w3.eth.block_number}")
 
@@ -227,6 +249,11 @@ def main():
     print(f"💰 ETH: {eth_bal:.6f}")
     if eth_bal < 0.00005:
         print("⚠️  Low ETH! Need ~0.00005+ ETH for gas")
+        notifier.send(
+            f"⚠️ <b>Low ETH balance</b>\nWallet: <code>{short_addr(wallet.address)}</code>\n"
+            f"Balance: {eth_bal:.6f} ETH (need ~0.00005+ for gas)",
+            level="important",
+        )
 
     # Contract
     contract = load_contract(w3)
@@ -237,6 +264,18 @@ def main():
     print(f"   Difficulty: {s['hex_zeros']} hex zeros ({s['difficulty_bits']}-bit)")
     print(f"   Wallet minted: {s['wallet_minted']/1e18:,.2f} / 10,000 PFFT")
     print(f"   Wallet balance: {s['wallet_bal']/1e18:,.2f} PFFT")
+
+    notifier.send(
+        "🚀 <b>PFFT Miner started</b> (CPU)\n"
+        f"Wallet: <code>{html_escape(wallet.address)}</code>\n"
+        f"ETH: {eth_bal:.6f}\n"
+        f"Supply: {s['total_minted']/1e18:,.0f} / {s['max_supply']/1e18:,.0f} PFFT "
+        f"({s['progress']:.1f}%)\n"
+        f"Next mint: ~{s['next_mint']/1e18:,.2f} PFFT\n"
+        f"Difficulty: {s['difficulty_bits']}-bit\n"
+        f"Wallet minted: {s['wallet_minted']/1e18:,.2f} / 10,000 PFFT",
+        level="important",
+    )
 
     # Mining loop
     round_num = 0
@@ -259,12 +298,25 @@ def main():
 
             if s['total_minted'] >= s['max_supply']:
                 print("  🏁 Max supply reached!")
+                notifier.send(
+                    "🏁 <b>Max supply reached</b> — mining stopped.",
+                    level="important",
+                )
                 break
             if s['wallet_minted'] >= 10_000 * 1e18:
                 print("  🏁 Wallet cap (10,000 PFFT) reached!")
+                notifier.send(
+                    "🏁 <b>Wallet cap reached</b> (10,000 PFFT) — mining stopped.\n"
+                    f"Wallet: <code>{short_addr(wallet.address)}</code>",
+                    level="important",
+                )
                 break
         except Exception as e:
             print(f"  ⚠️  Status error: {e}, retrying in 15s...")
+            notifier.send(
+                f"⚠️ <b>Status error</b>: <code>{html_escape(str(e)[:200])}</code>\nRetrying in 15s...",
+                level="errors",
+            )
             time.sleep(15)
             continue
 
@@ -292,19 +344,48 @@ def main():
             print(f"  ⚠️  Verify error: {e}, submitting anyway...")
 
         # Submit mint
-        success = submit_mint(w3, wallet, contract, nonce)
-        if success:
+        mint = submit_mint(w3, wallet, contract, nonce)
+        if mint["success"]:
             total_minted_count += 1
             earned = s['next_mint'] / 1e18
             total_pfft_earned += earned
             print(f"  💰 +{earned:,.2f} PFFT | Total: {total_pfft_earned:,.2f} PFFT from {total_minted_count} mints")
 
             # Check new balance
+            new_bal = None
             try:
-                bal = contract.functions.balanceOf(wallet.address).call()
-                print(f"  💰 PFFT balance: {bal/1e18:,.2f}")
-            except:
+                new_bal = contract.functions.balanceOf(wallet.address).call()
+                print(f"  💰 PFFT balance: {new_bal/1e18:,.2f}")
+            except Exception:
                 pass
+
+            balance_line = (
+                f"PFFT balance: {new_bal/1e18:,.2f}\n" if new_bal is not None else ""
+            )
+            tx_hex = mint["tx_hash"]
+            notifier.send(
+                f"✅ <b>MINT OK</b> · Round #{round_num}\n"
+                f"+{earned:,.2f} PFFT (session: {total_pfft_earned:,.2f} PFFT / "
+                f"{total_minted_count} mints)\n"
+                f"{balance_line}"
+                f"Mining time: {mining_time:.0f}s · Difficulty: {s['difficulty_bits']}-bit\n"
+                f"Gas: {mint['gas_used']} · Block: {mint['block_number']}\n"
+                f"TX: <a href=\"https://etherscan.io/tx/0x{tx_hex}\">0x{tx_hex[:10]}...</a>",
+                level="important",
+            )
+        elif mint["error"] == "reverted":
+            tx_hex = mint["tx_hash"]
+            notifier.send(
+                f"❌ <b>MINT REVERTED</b> · Round #{round_num}\n"
+                f"Gas used: {mint['gas_used']}\n"
+                f"TX: <a href=\"https://etherscan.io/tx/0x{tx_hex}\">0x{tx_hex[:10]}...</a>",
+                level="important",
+            )
+        elif mint["error"]:
+            notifier.send(
+                f"❌ <b>TX error</b> · Round #{round_num}\n<code>{html_escape(mint['error'][:300])}</code>",
+                level="errors",
+            )
 
         # Summary
         elapsed = time.time() - global_start
@@ -315,12 +396,21 @@ def main():
             print(f"  ⏳ {PAUSE_BETWEEN_ROUNDS}s cooldown...")
             time.sleep(PAUSE_BETWEEN_ROUNDS)
 
+    runtime_min = (time.time() - global_start) / 60
     print(f"\n{'='*60}")
     print(f"  Session Summary")
     print(f"  Mints: {total_minted_count}")
     print(f"  PFFT earned: {total_pfft_earned:,.2f}")
-    print(f"  Runtime: {(time.time()-global_start)/60:.1f} min")
+    print(f"  Runtime: {runtime_min:.1f} min")
     print(f"{'='*60}")
+
+    notifier.send(
+        "🛑 <b>PFFT Miner stopped</b> (CPU)\n"
+        f"Mints: {total_minted_count}\n"
+        f"PFFT earned: {total_pfft_earned:,.2f}\n"
+        f"Runtime: {runtime_min:.1f} min",
+        level="important",
+    )
 
 
 if __name__ == "__main__":
