@@ -486,6 +486,79 @@ journalctl -u pfft-gpu-miner -f
 | `GPU_BLOCKS` | `65535` | CUDA grid blocks per kernel launch |
 | `GPU_THREADS` | `256` | CUDA threads per block |
 | `GPU_BATCHES_PER_STATUS` | `32` | Kernel batches before status print |
+| `TELEGRAM_BOT_TOKEN` | empty (disabled) | Bot token from @BotFather |
+| `TELEGRAM_CHAT_ID` | empty (disabled) | Chat / channel / user ID to receive notifications |
+| `TELEGRAM_NOTIFY_LEVEL` | `important` | One of `all`, `important`, `errors` |
+| `TELEGRAM_DISABLE_PREVIEW` | `1` | Disable link previews in messages (`1`/`0`) |
+| `TELEGRAM_TIMEOUT` | `10` | HTTP timeout for Telegram API (seconds) |
+
+---
+
+# Telegram notifications (optional)
+
+Both the CPU and GPU miner can send realtime status to a Telegram chat. Leave
+the token / chat id empty in `.env` to disable Telegram entirely — existing
+setups need no changes.
+
+## 1. Create the bot
+
+1. Open Telegram and chat with [@BotFather](https://t.me/BotFather).
+2. Send `/newbot` and follow the prompts. Save the **HTTP API token**.
+3. Send a message (e.g. `/start`) to your new bot so it has permission to DM you.
+
+## 2. Find your chat ID
+
+Open this URL in a browser (replace `<TOKEN>` with your bot token):
+
+```
+https://api.telegram.org/bot<TOKEN>/getUpdates
+```
+
+Look for `"chat":{"id": 123456789, ...}` in the JSON. That number is your
+`TELEGRAM_CHAT_ID`. For groups, add the bot to the group first, send any
+message, then call `getUpdates` again — the group id usually starts with `-`.
+
+For Telegram channels, use the channel username (e.g. `@mychannel`) as the
+chat id and make the bot an administrator of the channel.
+
+## 3. Configure `.env`
+
+```bash
+TELEGRAM_BOT_TOKEN=123456789:AA...your_token...
+TELEGRAM_CHAT_ID=123456789
+TELEGRAM_NOTIFY_LEVEL=important
+```
+
+`TELEGRAM_NOTIFY_LEVEL` controls how chatty the bot is:
+
+| Level | What you receive |
+|-------|------------------|
+| `errors` | Errors + miner stop summary only |
+| `important` *(default)* | Start, low-ETH warning, every mint result, cap reached, errors, stop |
+| `all` | Same as `important` for now (reserved for future per-round status events) |
+
+## 4. Verify
+
+```bash
+cd /root/pfft-miner
+source venv/bin/activate
+python3 telegram_notifier.py
+```
+
+You should receive a `🧪 PFFT Miner Telegram test` message. If you see
+`Telegram is NOT configured`, recheck `.env`. If you see a `Telegram HTTP ...`
+warning, the token or chat id is wrong.
+
+## 5. What you will see while mining
+
+- `🚀 PFFT Miner started` — wallet, ETH balance, supply, difficulty
+- `⚠️ Low ETH balance` — if the wallet has less than ~0.00005 ETH
+- `✅ MINT OK` — round number, PFFT earned, session totals, Etherscan link
+- `❌ MINT REVERTED` — on-chain revert with TX link
+- `❌ TX error` — pre-flight transaction error (RPC, nonce, gas, etc.)
+- `⚠️ Status error` — RPC issues while reading contract state
+- `🏁 Max supply reached` / `🏁 Wallet cap reached` — mining stopped
+- `🛑 PFFT Miner stopped` — final session summary (mints, PFFT, runtime)
 
 ---
 
@@ -519,6 +592,7 @@ journalctl -u pfft-gpu-miner -f
 |------|-------------|
 | `pfft_miner.py` | CPU miner script |
 | `pfft_gpu_miner.py` | NVIDIA CUDA GPU miner script |
+| `telegram_notifier.py` | Optional Telegram notification helper (stdlib only) |
 | `requirements.txt` | Python dependencies for CPU + GPU miner |
 | `.env.example` | Config template |
 | `pfft-miner.service` | CPU systemd unit file |
